@@ -9,6 +9,25 @@ import 'dotenv/config.js'
 import { schedule } from 'node-cron'
 import { getDatabase } from './util/db.js'
 
+const MAX_LIMIT = 10000
+
+const VALID_WHERE_VALUES = new Set([
+  'name',
+  'type',
+  'motto',
+  'flag',
+  'exnation',
+  'category',
+  'description',
+  'region',
+  'cardcategory',
+  'badges',
+  'trophies',
+  'status',
+])
+
+const VALID_CONDITIONS = new Set(['IS', 'IS NOT', 'LIKE', 'NOT LIKE', '=', '>=', '<=', 'HAS', 'HAS NO'])
+
 const port = process.env.PORT || 3000
 
 const app = express()
@@ -77,11 +96,15 @@ function buildWhereClause(req) {
             clauser[2] = 'ultra-rare'
             clauser.pop()
           }
+          const whereValue = clauser[0] || ''
+          const conditionValue = clauser[1] || ''
+          if (whereValue && !VALID_WHERE_VALUES.has(whereValue)) return null
+          if (conditionValue && !VALID_CONDITIONS.has(conditionValue)) return null
           return {
             qualifier: 'AND',
-            whereValue: clauser[0],
-            conditionValue: clauser[1],
-            input: clauser[2],
+            whereValue,
+            conditionValue,
+            input: clauser[2] || '',
             trophyPercentage: clauser[3] ? clauser[3] : '',
           }
         })
@@ -94,8 +117,12 @@ function buildWhereClause(req) {
     const clause = clauseBuilder[i]
     if (clause.whereValue === 'status') continue
     if (clause.whereValue !== '') {
+      const trophyCode = trophies[clause.input]
+      if (clause.whereValue === 'trophies' && clause.conditionValue !== 'HAS NO' && !trophyCode) continue
+
       if (i > 0 && !where.endsWith('WHERE')) where += ` ${clause.qualifier}`
 
+      const input = String(clause.input).replace(/'/g, "''")
       if (clause.whereValue === 'exnation') {
         where += ` REGION ${clause.input === 'TRUE' ? 'IS' : 'IS NOT'} NULL`
       } else {
@@ -104,7 +131,7 @@ function buildWhereClause(req) {
             if (clause.conditionValue === 'HAS NO') {
               where += ` JSON_EXTRACT(badges, '$') = '{}'`
             } else {
-              where += ` JSON_EXTRACT(${clause.whereValue}, '$.${clause.input}') ${
+              where += ` JSON_EXTRACT(${clause.whereValue}, '$.${input}') ${
                 clause.conditionValue === 'IS' ? ' >= 1' : 'IS NULL'
               }`
             }
@@ -112,14 +139,15 @@ function buildWhereClause(req) {
             if (clause.conditionValue === 'HAS NO') {
               where += ` JSON_EXTRACT(trophies, '$') = '{}'`
             } else {
-              where += ` JSON_EXTRACT(${clause.whereValue}, '$.${trophies[clause.input]}-${
-                clause.trophyPercentage
+              const percentage = String(clause.trophyPercentage).replace(/'/g, "''")
+              where += ` JSON_EXTRACT(${clause.whereValue}, '$.${trophyCode}-${
+                percentage
               }') ${clause.conditionValue === 'IS' ? ' IS NOT NULL' : 'IS NULL'}`
             }
           }
         } else {
           where += ` ${clause.whereValue} ${clause.conditionValue} ${
-            clause.conditionValue.includes('LIKE') ? `'%${clause.input}%'` : `'${clause.input}'`
+            clause.conditionValue.includes('LIKE') ? `'%${input}%'` : `'${input}'`
           } COLLATE NOCASE`
         }
       }
@@ -138,7 +166,10 @@ app.get('/api', limiter, async (req, res) => {
   try {
     const origin = req.headers['x-origin']
     const db = getDatabase()
-    const limit = parseInt(req.query.limit) || 25
+    const clientFiltering = req.query.decks || req.query.collections || req.query.bids
+    const limit = clientFiltering
+      ? parseInt(req.query.limit) || 25
+      : Math.min(parseInt(req.query.limit) || 25, MAX_LIMIT)
     const page = parseInt(req.query.page - 1) || 0
     const table = getTable(req)
 
@@ -170,6 +201,7 @@ app.get('/api', limiter, async (req, res) => {
     const countQuery = `SELECT COUNT(*) as total FROM ${table}${where}`
     const totalCount = await getOrSetToCache(countQuery, () => db.prepare(countQuery).get(), origin, 'countQuery')
 
+    res.set('Cache-Control', 'public, max-age=3600')
     res.send({
       total: totalCount.total,
       limit: limit,
